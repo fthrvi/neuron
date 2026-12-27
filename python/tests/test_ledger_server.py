@@ -995,3 +995,50 @@ def test_mangled_short_roster_row_is_not_admitted(tmp_path, timestamps, monkeypa
         assert _v2_request(
             base, "GET", "/balance", identity, timestamp=timestamps.next()
         )[0] == 401
+
+
+def _settle(base, identity, receipt, timestamps):
+    return _v2_request(base, "POST", "/settle", identity, {"receipt": receipt},
+                       timestamp=timestamps.next())
+
+
+def test_v2_a_variant_receipt_of_one_run_is_not_paid_twice(v2_server, v2_identities, timestamps):
+    """The receipt id also hashes the chain list, which no worker signs. Appending an unsigned
+    stage gave the same signed work a new receipt id and paid it again (2026-12-27 audit).
+    Each piece of signed work (run, output, worker key, layers) is now payable once."""
+    base, service = v2_server
+    first = _sign_receipt(_v2_receipt("run-x"), v2_identities)
+    variant = json.loads(json.dumps(first))
+    variant["chain"].append({"node_id": "worker-alice", "layer_start": 20, "layer_end": 30})
+    code1, r1 = _settle(base, v2_identities["alice"], first, timestamps)
+    code2, r2 = _settle(base, v2_identities["alice"], variant, timestamps)
+    assert code1 == code2 == 200
+    assert r1["receipt_id"] != r2["receipt_id"]
+    assert r1["charged"] == 40 and r2["charged"] == 0 and r2["credited"] == {}
+    assert service.store.balance("bob") == 20 and service.store.balance("carol") == 20
+    assert service.store.balance("alice") == -40
+
+
+def test_v2_a_variant_still_pays_work_that_was_not_paid_before(v2_server, v2_identities, timestamps):
+    """Only pieces already paid are dropped: a later receipt of the same run that carries a
+    signature the first one lacked pays that new piece, and only it."""
+    base, service = v2_server
+    partial = _sign_receipt(_v2_receipt("run-y"), v2_identities)
+    full = json.loads(json.dumps(partial))
+    partial["worker_signatures"] = partial["worker_signatures"][:1]          # bob only
+    partial["chain"] = partial["chain"] + [{"node_id": "worker-alice", "layer_start": 20,
+                                            "layer_end": 30}]               # different receipt id
+    _c, r1 = _settle(base, v2_identities["alice"], partial, timestamps)
+    _c, r2 = _settle(base, v2_identities["alice"], full, timestamps)
+    assert r1["credited"] == {"bob": 20}
+    assert r2["credited"] == {"carol": 20} and r2["charged"] == 20
+    assert service.store.balance("bob") == 20 and service.store.balance("carol") == 20
+
+
+def test_v2_replaying_the_same_receipt_still_returns_its_stored_result(
+        v2_server, v2_identities, timestamps):
+    base, service = v2_server
+    receipt = _sign_receipt(_v2_receipt("run-z"), v2_identities)
+    _c, r1 = _settle(base, v2_identities["alice"], receipt, timestamps)
+    _c, r2 = _settle(base, v2_identities["alice"], receipt, timestamps)
+    assert r1 == r2 and r1["charged"] == 40

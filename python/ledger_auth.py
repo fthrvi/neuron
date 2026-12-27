@@ -387,17 +387,32 @@ def _valid_participation(
     return matched, operator, start, end
 
 
+def participation_key(run_id: str, output_sha256: str, pubkey: str, start: int, end: int) -> str:
+    """The identity of ONE paid piece of work: this worker key's layers [start, end) of this run's
+    output. Exactly what the worker's signature covers, plus the key that signed it. A receipt's id
+    also hashes the chain list and n_generated, which no worker signs, so two receipts for the same
+    run can differ in id while carrying the same valid signatures; this key cannot."""
+    material = f"{run_id}|{output_sha256}|{pubkey}|{start}|{end}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def verify_receipt(
     receipt: dict,
     requester_keyid: str,
     roster: Mapping[str, Mapping[str, object]],
-) -> tuple[str, dict[str, int], int]:
+    *,
+    with_participations: bool = False,
+):
     """Validate a receipt and compute credit from proven participation only.
 
     Invalid receipt structure/content raises :class:`ReceiptError`.  Invalid,
     unrostered, duplicated, or off-chain worker signatures earn no credit.
     Credits accrue to the rostered worker operator; the requester's own stages
     are local/free and therefore produce neither a credit nor a charge.
+
+    Returns ``(receipt_id, credited, units)``; with ``with_participations=True`` a fourth item,
+    ``[(participation_key, operator, amount), ...]`` for every credited piece, so the store can
+    pay each piece of work once whatever receipt carries it.
     """
     requester_row = roster.get(requester_keyid)
     if (
@@ -426,6 +441,7 @@ def verify_receipt(
     receipt_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     credited: dict[str, int] = {}
+    participations: list[tuple[str, str, int]] = []
     credited_stages: set[tuple[str, int, int]] = set()
     stages = set(chain)
     frozen_operators = {
@@ -457,7 +473,12 @@ def verify_receipt(
         credited_stages.add(stage)
         if operator == requester:
             continue
-        credited[operator] = credited.get(operator, 0) + n_generated * (end - start)
+        amount = n_generated * (end - start)
+        credited[operator] = credited.get(operator, 0) + amount
+        participations.append((
+            participation_key(run_id, output_hash, entry["pubkey"], start, end), operator, amount))
 
     units = sum(credited.values())
+    if with_participations:
+        return receipt_id, credited, units, participations
     return receipt_id, credited, units

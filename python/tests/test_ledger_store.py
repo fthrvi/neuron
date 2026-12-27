@@ -917,3 +917,24 @@ def test_import_legacy_snapshot_refuses_reserved_accounts(tmp_path, snapshot):
         with pytest.raises(LedgerValueError, match="reserved"):
             import_legacy_snapshot(snapshot, store)
         assert store._db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+
+
+def test_settle_participations_must_match_credited(tmp_path):
+    from core.ledger_store import LedgerStore, LedgerValueError
+    store = LedgerStore(tmp_path / "l.sqlite")
+    with pytest.raises(LedgerValueError, match="per account"):
+        store.settle("r1", "alice", {"bob": 10}, 10, "trusted",
+                     participations=[("k1", "bob", 5)])
+    with pytest.raises(LedgerValueError, match="twice"):
+        store.settle("r1", "alice", {"bob": 10}, 10, "trusted",
+                     participations=[("k1", "bob", 5), ("k1", "bob", 5)])
+
+
+def test_settle_pays_each_participation_once_across_receipts(tmp_path):
+    from core.ledger_store import LedgerStore
+    store = LedgerStore(tmp_path / "l.sqlite")
+    assert store.settle("r1", "alice", {"bob": 10}, 10, "trusted",
+                        participations=[("k1", "bob", 10)]) == -10
+    assert store.settle("r2", "alice", {"bob": 10}, 10, "trusted",
+                        participations=[("k1", "bob", 10)]) == 0
+    assert store.balance("bob") == 10 and store.balance("alice") == -10

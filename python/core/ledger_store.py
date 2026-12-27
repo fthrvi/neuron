@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -311,6 +311,13 @@ class LedgerStore:
                 tier TEXT NOT NULL DEFAULT 'stranger'
             );
 
+            -- One row per paid piece of work (see ledger_auth.participation_key): a piece already
+            -- paid through one receipt earns nothing through another receipt of the same run.
+            CREATE TABLE IF NOT EXISTS receipt_participations (
+                part_key TEXT PRIMARY KEY,
+                receipt_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS receipts (
                 receipt_id TEXT PRIMARY KEY,
                 requester TEXT NOT NULL,
@@ -2520,11 +2527,17 @@ class LedgerStore:
         *,
         account_tiers: Mapping[str, str] | None = None,
         return_stored: bool = False,
+        participations: Sequence[tuple[str, str, int]] | None = None,
     ) -> int | dict[str, Any]:
         """Apply a verified receipt once and return the requester's delta.
 
         Replaying an already-settled ``receipt_id`` returns its stored delta and
         makes no writes.  A disputed or legacy receipt can never be settled.
+
+        ``participations`` (``[(key, account, amount)]``, summing per account to ``credited``)
+        makes each piece of work payable once across ALL receipts: a piece whose key was already
+        paid is dropped from this settlement (credit and charge alike), in the same transaction
+        that records the new keys.
         """
         receipt_id = _identifier(receipt_id, "receipt_id")
         requester = _identifier(requester, "requester")
@@ -2543,6 +2556,21 @@ class LedgerStore:
             clean_credits[account] = _amount(amount, f"credit for {account}")
         if sum(clean_credits.values()) != charged:
             raise LedgerValueError("credited amounts must sum to charged")
+        clean_parts: list[tuple[str, str, int]] | None = None
+        if participations is not None:
+            clean_parts, per_account = [], {}
+            for part in participations:
+                if not (isinstance(part, (tuple, list)) and len(part) == 3):
+                    raise LedgerValueError("each participation must be (key, account, amount)")
+                key = _identifier(part[0], "participation key")
+                account = _identifier(part[1], "participation account")
+                amount = _amount(part[2], "participation amount")
+                if any(key == k for k, _a, _m in clean_parts):
+                    raise LedgerValueError("a participation key is listed twice")
+                clean_parts.append((key, account, amount))
+                per_account[account] = per_account.get(account, 0) + amount
+            if per_account != clean_credits:
+                raise LedgerValueError("participations must sum to credited, per account")
         clean_account_tiers = {
             account: _tier(account_tiers[account])
             for account in clean_credits
@@ -2554,9 +2582,7 @@ class LedgerStore:
             # A free settle may only cover the requester's OWN work. Crediting anyone while
             # charging nothing would mint units from nothing.
             raise LedgerValueError("a zero-charge settle cannot credit any account")
-        credited_json = json.dumps(clean_credits, sort_keys=True, separators=(",", ":"))
         now = self._now()
-        delta = -charged
 
         def operation(db: sqlite3.Connection) -> dict[str, Any]:
             existing = db.execute(
@@ -2577,6 +2603,22 @@ class LedgerStore:
                     f"receipt {receipt_id!r} is {existing['state']} and cannot be settled"
                 )
 
+            credits_now, charged_now, new_keys = clean_credits, charged, []
+            if clean_parts is not None:
+                credits_now = {}
+                for key, account, amount in clean_parts:
+                    if db.execute("SELECT 1 FROM receipt_participations WHERE part_key=?",
+                                  (key,)).fetchone():
+                        continue          # this piece of work was already paid by another receipt
+                    credits_now[account] = credits_now.get(account, 0) + amount
+                    new_keys.append(key)
+                charged_now = sum(credits_now.values())
+            return settle_with(db, credits_now, charged_now, new_keys)
+
+        def settle_with(db: sqlite3.Connection, clean_credits: dict[str, int], charged: int,
+                        new_keys: list[str]) -> dict[str, Any]:
+            credited_json = json.dumps(clean_credits, sort_keys=True, separators=(",", ":"))
+            delta = -charged
             old_requester_balance = self._balance_in(db, requester)
             funded = self._funding_backed_balance_in(db, requester, now) >= charged
             if not _may_debit(old_requester_balance, charged, tier):
@@ -2605,6 +2647,10 @@ class LedgerStore:
                 "INSERT INTO legacy_funding_projection(receipt_id, funded) VALUES (?, ?)",
                 (receipt_id, int(funded)),
             )
+            for key in new_keys:
+                db.execute(
+                    "INSERT INTO receipt_participations(part_key, receipt_id, created_at) "
+                    "VALUES (?, ?, ?)", (key, receipt_id, now))
             for account in final:
                 account_tier = (
                     tier if account == requester

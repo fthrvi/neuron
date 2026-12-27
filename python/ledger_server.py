@@ -1200,8 +1200,8 @@ class V2LedgerService:
             raise ReceiptError("legacy settle body must contain exactly receipt")
         requester, tier = _row_identity(keyid, roster)
         try:
-            receipt_id, credited, charged = verify_receipt(
-                body["receipt"], keyid, roster
+            receipt_id, credited, charged, participations = verify_receipt(
+                body["receipt"], keyid, roster, with_participations=True
             )
         except SettlementFrozen as exc:
             # Replays are historical reads: roster changes must not alter the
@@ -1224,6 +1224,7 @@ class V2LedgerService:
             receipt_id, requester, credited, charged, tier,
             account_tiers=_operator_tiers(roster),
             return_stored=True,
+            participations=participations,
         )
         assert isinstance(stored, dict)
         return {
