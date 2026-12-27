@@ -442,3 +442,10 @@ def test_a_signer_cannot_claim_another_nodes_short_id():
     receipt["chain"] = [{"node_id": victim_pub[:14], "layer_start": 0, "layer_end": 28}]
     receipt["worker_signatures"] = [_participation(w_private, w_pub, receipt, victim_pub, 0, 28)]
     assert verify_receipt(receipt, req_pub, roster)[1] == {}
+
+
+
+def test_participation_key_ignores_hex_case():
+    from ledger_auth import participation_key
+    assert participation_key("r", "AB", "CD" * 32, 0, 10) == participation_key("r", "ab", "cd" * 32, 0, 10)
+    assert participation_key("r", "ab", "cd" * 32, 0, 10) != participation_key("r", "ab", "cd" * 32, 0, 11)

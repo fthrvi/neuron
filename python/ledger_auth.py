@@ -392,7 +392,8 @@ def participation_key(run_id: str, output_sha256: str, pubkey: str, start: int, 
     output. Exactly what the worker's signature covers, plus the key that signed it. A receipt's id
     also hashes the chain list and n_generated, which no worker signs, so two receipts for the same
     run can differ in id while carrying the same valid signatures; this key cannot."""
-    material = f"{run_id}|{output_sha256}|{pubkey}|{start}|{end}"
+    # hex case must not make the same worker key two different pieces of work
+    material = f"{run_id}|{output_sha256.lower()}|{pubkey.lower()}|{start}|{end}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
